@@ -32,7 +32,7 @@ Restano disponibili il catalogo iBlock e iVolume, i temi chiaro e scuro, le vist
 | macOS — Intel e Apple Silicon, un unico file | [Scarica per macOS](https://github.com/Domenico-lel/iDom-Hub/releases/latest/download/iDom-Launcher-macOS.dmg) |
 | Windows 64 bit | [Scarica per Windows](https://github.com/Domenico-lel/iDom-Hub/releases/latest/download/iDom-Launcher-Windows.exe) |
 
-**Mac:** apri il DMG e trascina **iDom Launcher** in Applicazioni. **Windows:** apri l’EXE e segui l’installazione guidata. Ci sono soltanto due installer: `iDom-Launcher-macOS.dmg` e `iDom-Launcher-Windows.exe`. I collegamenti **Source code** vengono aggiunti automaticamente da GitHub per gli sviluppatori e non servono per installare il launcher.
+**Mac:** apri il DMG e trascina **iDom Launcher** in Applicazioni. **Windows:** apri l’EXE e segui l’installazione guidata. I due installer sono `iDom-Launcher-macOS.dmg` e `iDom-Launcher-Windows.exe`. Lo ZIP macOS nelle release è usato dal launcher per gli aggiornamenti. I collegamenti **Source code** vengono aggiunti automaticamente da GitHub per gli sviluppatori e non servono per installare il launcher.
 
  Firma Developer ID, notarizzazione Apple e certificato Windows non sono ancora configurati: il sistema potrebbe mostrare avvisi all’avvio. Il launcher non disattiva Gatekeeper. Non servono account o token personali per usare i repository pubblici.
 
@@ -91,9 +91,9 @@ La procedura [Build and release](https://github.com/Domenico-lel/iDom-Hub/action
 1. Modifica il codice, incrementa `version` in `package.json` e aggiorna `RELEASE_NOTES.md`.
 2. Pusha su `main`.
 3. GitHub Actions esegue i test e compila un unico DMG universale per Mac Intel e Apple Silicon e un installer EXE per Windows x64.
-4. Se le build passano, crea il tag `vX.Y.Z`, pubblica una release normale e allega soltanto i due installer. I checksum SHA-256 sono mostrati da GitHub accanto ai file.
+4. Se le build passano, crea il tag `vX.Y.Z`, pubblica una release normale e allega i due installer e lo ZIP per gli aggiornamenti macOS. I checksum SHA-256 sono mostrati da GitHub accanto ai file.
 
-Per una nuova versione incrementa `version` in `package.json`. Le release che hanno già i due installer corretti non vengono ricompilate. Una release con vecchi pacchetti separati viene aggiornata ai due installer: i file superflui vengono rimossi solo dopo il caricamento riuscito dei nuovi pacchetti. Le eventuali prerelease vengono convertite in release normali. Puoi avviare la procedura anche da **Actions → Build and release → Run workflow**. Un tag inviato manualmente deve corrispondere alla versione del package.
+Per una nuova versione incrementa `version` in `package.json`. Le versioni già pubblicate conservano i loro file. La nuova release resta in bozza fino al caricamento di tutti i pacchetti. Puoi avviare la procedura anche da **Actions → Build and release → Run workflow**. Un tag inviato manualmente deve corrispondere alla versione del package.
 
 La procedura usa il `GITHUB_TOKEN` temporaneo di Actions; non inserire token personali nel codice. Il permesso di scrittura è limitato ai job che gestiscono la release; le build hanno accesso in lettura. I certificati di firma non sono configurati.
 
