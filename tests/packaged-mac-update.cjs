@@ -9,11 +9,16 @@ const asar=require(require.resolve('@electron/asar',{paths:[require.resolve('ele
 if(process.platform!=='darwin'){console.log('SKIP packaged Mac update on other platforms');process.exit(0);}
 (async()=>{
  const rollback=process.argv.includes('--rollback');
+ const bridge=process.argv.includes('--bridge');
  const source=path.resolve(process.argv.slice(2).find(arg=>!arg.startsWith('-'))||'dist/mac-universal/iDom Launcher.app');
  const root=await fs.mkdtemp(path.join(os.tmpdir(),"idom packaged user's update-"));
  const target=path.join(root,'installed','iDom Launcher.app'),newApp=path.join(root,'image','iDom Launcher.app');
- const data=path.join(root,'data'),report=path.join(root,'report.jsonl'),image=path.join(root,'update.zip'),releaseFile=path.join(root,'release.json');
- const current=require('../package.json').version;const parts=current.split('.').map(Number);parts[2]++;const next=parts.join('.');
+ const data=path.join(root,'data'),report=path.join(root,'report.jsonl'),image=path.join(root,bridge?'update.dmg':'update.zip'),releaseFile=path.join(root,'release.json');
+ const buildVersion=require('../package.json').version;
+ const current=bridge?'1.0.8':buildVersion;
+ const parts=buildVersion.split('.').map(Number);parts[2]++;
+ const next=bridge?buildVersion:parts.join('.');
+ const assetName=bridge?'iDom-Launcher-macOS.dmg':'iDom-Launcher-macOS-update.zip';
  let parent,pids=[];
  try{
   await fs.mkdir(data,{recursive:true});
@@ -37,16 +42,39 @@ require('./src/main.cjs');`;
    await fs.mkdir(path.dirname(bundle),{recursive:true});await run('/usr/bin/ditto',[source,bundle]);
    const archive=path.join(bundle,'Contents/Resources/app.asar');const unpack=path.join(root,'unpack-'+version);asar.extractAll(archive,unpack);
    const pkg=JSON.parse(await fs.readFile(path.join(unpack,'package.json'),'utf8'));pkg.version=version;pkg.main='test-bootstrap.cjs';
+   if(bridge&&version===current){
+    for(const [tracked,destination] of [
+     ['src/self-updater.cjs',path.join(unpack,'src/self-updater.cjs')],
+     ['src/update-helpers/mac.sh',path.join(bundle,'Contents/Resources/update-helpers/mac.sh')]
+    ]){
+     const {stdout}=await run('git',['show',`v${current}:${tracked}`]);
+     await fs.writeFile(destination,stdout);
+    }
+   }
    await fs.writeFile(path.join(unpack,'package.json'),JSON.stringify(pkg));await fs.writeFile(path.join(unpack,'test-bootstrap.cjs'),bootstrap);
    await fs.rm(archive);await asar.createPackage(unpack,archive);await fs.rm(unpack,{recursive:true,force:true});
    const plist=path.join(bundle,'Contents/Info.plist');await run('/usr/bin/plutil',['-replace','CFBundleShortVersionString','-string',version,plist]);
    await run('/usr/bin/plutil',['-remove','ElectronAsarIntegrity',plist]).catch(()=>{});
    await run('/usr/bin/codesign',['--force','--deep','--sign','-',bundle]);await run('/usr/bin/codesign',['--verify','--deep','--strict',bundle]);
   }
-  await run('/usr/bin/ditto',['-c','-k','--sequesterRsrc','--keepParent',newApp,image],{timeout:120000});
+  if(bridge){
+   for(let attempt=0;attempt<3;attempt++){
+    try{
+     await fs.rm(image,{force:true});
+     await run('/usr/bin/hdiutil',['create','-ov','-volname','iDom Update Test','-fs','HFS+','-srcfolder',path.dirname(newApp),'-format','UDRO',image],{timeout:180000});
+     break;
+    }catch(error){
+     console.error('Fixture image creation:',error.stderr||error.message);
+     if(attempt===2)throw error;
+     await delay(3000);
+    }
+   }
+  }else{
+   await run('/usr/bin/ditto',['-c','-k','--sequesterRsrc','--keepParent',newApp,image],{timeout:120000});
+  }
   await fs.writeFile(path.join(data,'existing-settings.json'),'saved user data');
   const hash=crypto.createHash('sha256');for await(const chunk of createReadStream(image))hash.update(chunk);
-  await fs.writeFile(releaseFile,JSON.stringify({tag_name:'v'+next,assets:[{name:'iDom-Launcher-macOS-update.zip',size:(await fs.stat(image)).size,digest:'sha256:'+hash.digest('hex'),browser_download_url:`https://github.com/Domenico-lel/iDom-Hub/releases/download/v${next}/iDom-Launcher-macOS-update.zip`}]}));
+  await fs.writeFile(releaseFile,JSON.stringify({tag_name:'v'+next,assets:[{name:assetName,size:(await fs.stat(image)).size,digest:'sha256:'+hash.digest('hex'),browser_download_url:`https://github.com/Domenico-lel/iDom-Hub/releases/download/v${next}/${assetName}`}]}));
   parent=spawn(path.join(target,'Contents/MacOS/iDom Launcher'),[],{stdio:'ignore'});pids.push(parent.pid);
   const deadline=Date.now()+180000;let outcome;
   while(Date.now()<deadline){
@@ -75,7 +103,7 @@ require('./src/main.cjs');`;
   else assert.equal(JSON.parse(await fs.readFile(path.join(job,'ack.json'),'utf8')).version,next);
   for(let i=0;i<100;i++){if(!(await fs.readdir(path.dirname(target))).some(n=>n.includes('-backup-')||n.includes('-update-')))break;await delay(100);}
   const remaining=await fs.readdir(path.dirname(target));assert.ok(!remaining.some(n=>n.includes('-backup-')||n.includes('-update-')),'Staged bundle and backup are cleaned');
-  console.log(`PASS packaged macOS ${current} -> ${next}: real renderer button, production IPC, verified ZIP, physical helper, parent exit, replacement and ${rollback?'rollback':'startup acknowledgement'}.`);
+  console.log(`PASS packaged macOS ${current} -> ${next}: real renderer button, production IPC, verified ${bridge?'DMG':'ZIP'}, physical helper, parent exit, replacement and ${rollback?'rollback':'startup acknowledgement'}.`);
  }finally{
   try{const events=(await fs.readFile(report,'utf8')).trim().split('\n').map(l=>JSON.parse(l));pids.push(...events.map(e=>e.pid));}catch{}
   for(const pid of new Set(pids)){try{const {stdout}=await run('/bin/ps',['-p',String(pid),'-o','comm=']);if(stdout.includes(target+'/Contents/MacOS/'))process.kill(pid,'SIGTERM');}catch{}}

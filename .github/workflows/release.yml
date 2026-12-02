@@ -56,6 +56,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 11.25.0
@@ -96,6 +98,9 @@ jobs:
       - name: Complete packaged macOS update through renderer button
         if: runner.os == 'macOS'
         run: pnpm run test:packaged-mac
+      - name: Update macOS 1.0.8 to the new launcher through the existing DMG flow
+        if: runner.os == 'macOS'
+        run: pnpm run test:packaged-mac -- --bridge
       - name: Restore previous macOS bundle if the update fails to start
         if: runner.os == 'macOS'
         run: pnpm run test:packaged-mac -- --rollback

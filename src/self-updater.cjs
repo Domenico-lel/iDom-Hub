@@ -177,7 +177,7 @@ class SelfUpdater{
     }
     const log=await fs.open(path.join(plan.job,'helper.log'),'a');
     let child;
-    try{child=spawn(executable,args,{cwd:plan.job,detached:this.platform!=='win32',stdio:['ignore',log.fd,log.fd],windowsHide:true});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}catch(e){this.busy=false;await this.discard(plan);throw e;}finally{await log.close();}
+    try{child=spawn(executable,args,{cwd:this.platform==='win32'?path.dirname(executable):plan.job,detached:this.platform!=='win32',stdio:['ignore',log.fd,log.fd],windowsHide:true});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}catch(e){this.busy=false;await this.discard(plan);throw e;}finally{await log.close();}
     let failed=false;child.once('exit',code=>{failed=code!==0;});
     try{
       const deadline=Date.now()+15000;let ready=false;
