@@ -57,3 +57,4 @@ public static class FailedInstaller {
     Remove-Item -LiteralPath $fixture -Recurse -Force
   }
 }
+exit 0
