@@ -54,7 +54,13 @@ function powershellBootstrap(commandFile){
   // ShellExecute creates an independent hidden console that survives Electron.
   // DETACHED_PROCESS makes Windows PowerShell exit silently on some systems.
   const file=commandFile.replace(/'/g,"''");
-  return Buffer.from(`$ErrorActionPreference='Stop'; $s=New-Object System.Diagnostics.ProcessStartInfo; $s.FileName=Join-Path $PSHOME 'powershell.exe'; $s.Arguments='-NoProfile -NonInteractive -EncodedCommand '+[IO.File]::ReadAllText('${file}'); $s.UseShellExecute=$true; $s.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden; [Diagnostics.Process]::Start($s) | Out-Null`,'utf16le').toString('base64');
+  // Pass only a small bootstrap through ShellExecute, since the installer
+  // helper can grow large enough to hit Windows command-line limits.
+  const worker=Buffer.from(
+    `$ErrorActionPreference='Stop'; $p='${file}'; try { $source=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($p))); & ([ScriptBlock]::Create($source)) } catch { ($_ | Out-String) | Add-Content -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($p)) 'helper.log'); exit 1 }`,
+    'utf16le'
+  ).toString('base64');
+  return Buffer.from(`$ErrorActionPreference='Stop'; $s=New-Object System.Diagnostics.ProcessStartInfo; $s.FileName=Join-Path $PSHOME 'powershell.exe'; $s.Arguments='-NoProfile -NonInteractive -EncodedCommand ${worker}'; $s.UseShellExecute=$true; $s.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden; [Diagnostics.Process]::Start($s) | Out-Null`,'utf16le').toString('base64');
 }
 class SelfUpdater{
   constructor({dataDir,version,platform=process.platform,packaged=false,execPath=process.execPath,pid=process.pid,bundleId='it.domenicolella.hub',emit=()=>{},fetchImpl=fetch,ackTimeout=90,resourcesPath=process.resourcesPath}){
@@ -178,13 +184,12 @@ class SelfUpdater{
     const log=await fs.open(path.join(plan.job,'helper.log'),'a');
     let child;
     try{child=spawn(executable,args,{cwd:this.platform==='win32'?path.dirname(executable):plan.job,detached:this.platform!=='win32',stdio:['ignore',log.fd,log.fd],windowsHide:true});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}catch(e){this.busy=false;await this.discard(plan);throw e;}finally{await log.close();}
-    let failed=false;child.once('exit',code=>{failed=code!==0;});
     try{
-      const deadline=Date.now()+15000;let ready=false;
+      const deadline=Date.now()+(this.platform==='win32'?45000:15000);let ready=false;
       while(Date.now()<deadline){
         try{ready=(await readJson(path.join(plan.job,'ready.json'))).token===plan.token;}catch{}
         if(ready)break;
-        if(failed)throw Error('Il processo di aggiornamento si è chiuso prima di essere pronto.');
+        if(child.signalCode||(child.exitCode!==null&&child.exitCode!==0))throw Error('Il processo di aggiornamento si è chiuso prima di essere pronto.');
         await new Promise(resolve=>setTimeout(resolve,100));
       }
       if(!ready)throw Error('Il processo di aggiornamento non ha confermato l’avvio.');
