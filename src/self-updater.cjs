@@ -2,7 +2,7 @@
 // backups must operate on the physical archive, including its exact bytes.
 const nativeFs=process.versions.electron?require('original-fs'):require('node:fs');
 const fs=nativeFs.promises;
-// Scripts live INSIDE app.asar: read them through Electron's virtual filesystem.
+// Use Electron's virtual filesystem for source scripts during development.
 // Keep original-fs for physical installation files and byte-identical backups.
 const bundledFs=require('node:fs').promises;
 const {createWriteStream}=require('node:fs');
@@ -15,6 +15,7 @@ const {promisify}=require('node:util');
 const run=promisify(execFile);
 const {compareVersions}=require('./core.cjs');
 const REPO='Domenico-lel/iDom-Hub';
+const MAC_UPDATE_ZIP='iDom-Launcher-macOS-update.zip';
 const ASSETS={darwin:'iDom-Launcher-macOS.dmg',win32:'iDom-Launcher-Windows.exe'};
 const readJson=async p=>JSON.parse((await fs.readFile(p,'utf8')).replace(/^\uFEFF/,''));
 const exists=async p=>fs.access(p).then(()=>true,()=>false);
@@ -22,7 +23,9 @@ async function atomicJson(file,data){await fs.writeFile(file+'.tmp',JSON.stringi
 function releaseInfo(release,current,platform){
   if(release.draft||release.prerelease)return {available:false};
   const comparison=compareVersions(release.tag_name,current);
-  const asset=release.assets?.find(a=>a.name===ASSETS[platform]);
+  const installer=release.assets?.find(a=>a.name===ASSETS[platform]);
+  const zip=platform==='darwin'?release.assets?.find(a=>a.name===MAC_UPDATE_ZIP):null;
+  const asset=zip?.digest?zip:installer;
   return {available:comparison===1&&!!asset,latest:release.tag_name?.replace(/^v/,''),asset};
 }
 function validateAsset(asset){
@@ -51,7 +54,13 @@ function powershellBootstrap(commandFile){
   // ShellExecute creates an independent hidden console that survives Electron.
   // DETACHED_PROCESS makes Windows PowerShell exit silently on some systems.
   const file=commandFile.replace(/'/g,"''");
-  return Buffer.from(`$ErrorActionPreference='Stop'; $s=New-Object System.Diagnostics.ProcessStartInfo; $s.FileName=Join-Path $PSHOME 'powershell.exe'; $s.Arguments='-NoProfile -NonInteractive -EncodedCommand '+[IO.File]::ReadAllText('${file}'); $s.UseShellExecute=$true; $s.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden; [Diagnostics.Process]::Start($s) | Out-Null`,'utf16le').toString('base64');
+  // Pass only a small bootstrap through ShellExecute, since the installer
+  // helper can grow large enough to hit Windows command-line limits.
+  const worker=Buffer.from(
+    `$ErrorActionPreference='Stop'; $p='${file}'; try { $source=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($p))); & ([ScriptBlock]::Create($source)) } catch { ($_ | Out-String) | Add-Content -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($p)) 'helper.log'); exit 1 }`,
+    'utf16le'
+  ).toString('base64');
+  return Buffer.from(`$ErrorActionPreference='Stop'; $s=New-Object System.Diagnostics.ProcessStartInfo; $s.FileName=Join-Path $PSHOME 'powershell.exe'; $s.Arguments='-NoProfile -NonInteractive -EncodedCommand ${worker}'; $s.UseShellExecute=$true; $s.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden; [Diagnostics.Process]::Start($s) | Out-Null`,'utf16le').toString('base64');
 }
 class SelfUpdater{
   constructor({dataDir,version,platform=process.platform,packaged=false,execPath=process.execPath,pid=process.pid,bundleId='it.domenicolella.hub',emit=()=>{},fetchImpl=fetch,ackTimeout=90,resourcesPath=process.resourcesPath}){
@@ -90,7 +99,7 @@ class SelfUpdater{
   async prepare(){
     if(this.busy)throw Error('Un aggiornamento del launcher è già in corso.');
     if(!this.packaged||!ASSETS[this.platform])throw Error('Usa la versione installata del launcher per aggiornarlo.');
-    this.busy=true;this.controller=new AbortController();let job,stage,mount;
+    this.busy=true;this.controller=new AbortController();let job,stage,backup,mount;
     const notify=(phase,progress=0)=>this.emit({phase,progress});
     const checkAbort=()=>this.controller.signal.throwIfAborted();
     try{
@@ -99,37 +108,59 @@ class SelfUpdater{
       const token=crypto.randomUUID();await fs.mkdir(this.root,{recursive:true,mode:0o700});job=path.join(this.root,'job-'+token);await fs.mkdir(job,{mode:0o700});
       const archive=path.join(job,asset.name);notify('Download');
       await downloadVerified(asset,archive,{fetchImpl:this.fetchImpl,signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(300000)]),emit:this.emit});checkAbort();notify('Verifica',100);
-      let target,backup,parentStarted='';
+      let target,parentStarted='';
       if(this.platform==='darwin'){
         target=path.dirname(path.dirname(path.dirname(this.execPath)));
         if(!target.endsWith('.app')||target.includes('/AppTranslocation/')||target.startsWith('/Volumes/'))throw Error('Sposta iDom Launcher in Applicazioni e riaprilo prima di aggiornarlo.');
         if((await fs.lstat(target)).isSymbolicLink())throw Error('Avvia il launcher dalla sua cartella originale per aggiornarlo.');
         const current=await this.bundleInfo(target);if(current.CFBundleIdentifier!==this.bundleId||compareVersions(current.CFBundleShortVersionString,this.version)!==0)throw Error('La copia del launcher da aggiornare non corrisponde.');
         await this.probe(path.dirname(target));
-        mount=path.join(job,'mount');await fs.mkdir(mount);await run('/usr/bin/hdiutil',['attach','-readonly','-nobrowse','-mountpoint',mount,archive],{timeout:60000});checkAbort();
-        const source=path.join(mount,'iDom Launcher.app');const info=await this.bundleInfo(source);
+        const unpacked=path.join(job,'unpacked');
+        await fs.mkdir(unpacked);
+        if(asset.name===MAC_UPDATE_ZIP){
+          await run('/usr/bin/ditto',['-x','-k',archive,unpacked],{timeout:120000});
+        }else{
+          await run('/usr/bin/hdiutil',['attach','-readonly','-nobrowse','-mountpoint',unpacked,archive],{timeout:60000});
+          mount=unpacked;
+        }
+        checkAbort();
+        const source=path.join(unpacked,'iDom Launcher.app');const info=await this.bundleInfo(source);
         if(info.CFBundleIdentifier!==this.bundleId||info.CFBundlePackageType!=='APPL'||compareVersions(info.CFBundleShortVersionString,status.latest)!==0)throw Error('Il pacchetto non contiene la versione prevista di iDom Launcher.');
         const {stdout:system}=await run('/usr/bin/sw_vers',['-productVersion']);if(compareVersions(system.trim(),info.LSMinimumSystemVersion||'13.0')<0)throw Error(`L’aggiornamento richiede macOS ${info.LSMinimumSystemVersion}.`);
-        await run('/usr/bin/codesign',['--verify','--deep','--strict',source]);
         stage=path.join(path.dirname(target),`.iDom-Launcher-update-${token}.app`);backup=path.join(path.dirname(target),`.iDom-Launcher-backup-${token}.app`);
-        notify('Preparazione',100);await run('/usr/bin/ditto',[source,stage],{timeout:120000});checkAbort();
+        notify('Preparazione',100);
+        await run('/usr/bin/ditto',[source,stage],{timeout:120000});
+        await run('/usr/bin/codesign',['--verify','--deep','--strict',stage],{timeout:60000});
+        checkAbort();
         // Preserve the existing quarantine metadata; never clear Gatekeeper flags.
         let quarantine;try{quarantine=(await run('/usr/bin/xattr',['-p','com.apple.quarantine',target])).stdout.trim();}catch{}
         if(quarantine)await run('/usr/bin/xattr',['-w','com.apple.quarantine',quarantine,stage]);
-        await run('/usr/bin/hdiutil',['detach',mount],{timeout:30000});mount=null;
+        if(mount){
+          await run('/usr/bin/hdiutil',['detach',mount],{timeout:30000});
+          mount=null;
+        }
         parentStarted=(await run('/bin/ps',['-p',String(this.pid),'-o','lstart='])).stdout.trim();
       }else{
         target=this.execPath;const dir=path.dirname(target);
         if(path.basename(target).toLowerCase()!=='idom launcher.exe'||!(await exists(path.join(dir,'resources','app.asar')))||!(await exists(path.join(dir,'Uninstall iDom Launcher.exe'))))throw Error('Installa il launcher con il suo installer Windows prima di aggiornarlo.');
-        await this.probe(dir);backup=path.join(job,'backup');notify('Preparazione',100);await fs.cp(dir,backup,{recursive:true,dereference:false});checkAbort();
+        await this.probe(dir);
+        await this.probe(path.dirname(dir));
+        backup=path.join(path.dirname(dir),'.iDom-Launcher-backup-'+token);
+        notify('Preparazione',100);
+        await fs.cp(dir,backup,{recursive:true,dereference:false,errorOnExist:true,force:false});
+        checkAbort();
       }
       const plan={job,token,version:status.latest,bundleId:this.bundleId,target,stage,backup,archive,digest:asset.digest.slice(7).toLowerCase(),parentPid:this.pid,parentStarted,timeout:this.ackTimeout,result:path.join(this.root,'last-result.json')};
       await atomicJson(path.join(job,'manifest.json'),plan);checkAbort();notify('Pronto al riavvio',100);
       return plan;
     }catch(e){
       if(stage)await fs.rm(stage,{recursive:true,force:true}).catch(()=>{});
-      if(mount)await run('/usr/bin/hdiutil',['detach',mount],{timeout:30000}).catch(()=>{});
-      if(job)await fs.rm(job,{recursive:true,force:true}).catch(()=>{});
+      if(backup&&this.platform==='win32')await fs.rm(backup,{recursive:true,force:true}).catch(()=>{});
+      if(mount){
+        try{await run('/usr/bin/hdiutil',['detach',mount],{timeout:30000});mount=null;}
+        catch{ /* Leave a mounted volume alone if macOS refuses to detach it. */ }
+      }
+      if(job&&!mount)await fs.rm(job,{recursive:true,force:true}).catch(()=>{});
       this.busy=false;throw e;
     }
   }
@@ -152,20 +183,19 @@ class SelfUpdater{
     }
     const log=await fs.open(path.join(plan.job,'helper.log'),'a');
     let child;
-    try{child=spawn(executable,args,{detached:this.platform!=='win32',stdio:['ignore',log.fd,log.fd],windowsHide:true});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}catch(e){this.busy=false;await this.discard(plan);throw e;}finally{await log.close();}
-    let failed=false;child.once('exit',code=>{failed=code!==0;});
+    try{child=spawn(executable,args,{cwd:this.platform==='win32'?path.dirname(executable):plan.job,detached:this.platform!=='win32',stdio:['ignore',log.fd,log.fd],windowsHide:true});await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}catch(e){this.busy=false;await this.discard(plan);throw e;}finally{await log.close();}
     try{
-      const deadline=Date.now()+15000;let ready=false;
+      const deadline=Date.now()+(this.platform==='win32'?45000:15000);let ready=false;
       while(Date.now()<deadline){
         try{ready=(await readJson(path.join(plan.job,'ready.json'))).token===plan.token;}catch{}
         if(ready)break;
-        if(failed)throw Error('Il processo di aggiornamento si è chiuso prima di essere pronto.');
+        if(child.signalCode||(child.exitCode!==null&&child.exitCode!==0))throw Error('Il processo di aggiornamento si è chiuso prima di essere pronto.');
         await new Promise(resolve=>setTimeout(resolve,100));
       }
       if(!ready)throw Error('Il processo di aggiornamento non ha confermato l’avvio.');
     }catch(e){child.kill();this.busy=false;throw e;}
     child.unref();this.restarting=true;this.emit({phase:'Riavvio',progress:100});return true;
   }
-  async discard(plan){if(plan.stage)await fs.rm(plan.stage,{recursive:true,force:true}).catch(()=>{});await fs.rm(plan.job,{recursive:true,force:true}).catch(()=>{});this.busy=false;}
+  async discard(plan){if(plan.stage)await fs.rm(plan.stage,{recursive:true,force:true}).catch(()=>{});if(plan.backup&&this.platform==='win32')await fs.rm(plan.backup,{recursive:true,force:true}).catch(()=>{});await fs.rm(plan.job,{recursive:true,force:true}).catch(()=>{});this.busy=false;}
 }
 module.exports={SelfUpdater,releaseInfo,validateAsset,downloadVerified,powershellCommand,powershellBootstrap,atomicJson};

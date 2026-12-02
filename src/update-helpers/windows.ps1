@@ -5,6 +5,8 @@ $m = Get-Content -LiteralPath (Join-Path $Job 'manifest.json') -Raw | ConvertFro
 $changed = $false
 $candidate = $null
 $confirmed = $false
+$directory = Split-Path -Parent $m.target
+$failedDirectory = Join-Path (Split-Path -Parent $directory) ('.iDom-Launcher-failed-' + $m.token)
 function Write-Result([bool]$Success, [string]$Message) {
   @{version=$m.version; token=$m.token; success=$Success; message=$Message} | ConvertTo-Json -Compress | Set-Content -LiteralPath ($m.result + '.tmp') -Encoding UTF8
   Move-Item -LiteralPath ($m.result + '.tmp') -Destination $m.result -Force
@@ -28,10 +30,9 @@ try {
   try { $actualDigest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
   finally { $stream.Dispose(); $sha.Dispose() }
   if ($actualDigest -ne $m.digest) { throw 'Installer checksum mismatch' }
-  $directory = Split-Path -Parent $m.target
   # NSIS requires /D last, with its full path unquoted even when it contains spaces.
-  $changed = $true
   $installer = Start-Process -FilePath $m.archive -ArgumentList ("/S /currentuser /D=" + $directory) -WindowStyle Hidden -PassThru
+  $changed = $true
   if (-not $installer.WaitForExit(300000)) {
     $installer.Kill()
     $installer.WaitForExit()
@@ -54,20 +55,35 @@ try {
 } catch {
   $_ | Out-String | Add-Content -LiteralPath (Join-Path $Job 'helper.log')
   if ($confirmed) { exit 0 }
-  if ($null -ne $candidate -and -not $candidate.HasExited) {
-    $candidate.Kill()
-    $candidate.WaitForExit()
-  }
   if ($changed) {
     try {
-      Get-ChildItem -LiteralPath $m.backup -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Split-Path -Parent $m.target) -Recurse -Force }
+      if ($null -ne $candidate -and -not $candidate.HasExited) {
+        $candidate.Kill()
+        if (-not $candidate.WaitForExit(10000)) { throw 'Launcher did not stop' }
+      }
+      if (Test-Path -LiteralPath $directory) {
+        [IO.Directory]::Move($directory, $failedDirectory)
+      }
+      try {
+        [IO.Directory]::Move($m.backup, $directory)
+      } catch {
+        if (Test-Path -LiteralPath $failedDirectory) {
+          [IO.Directory]::Move($failedDirectory, $directory)
+        }
+        throw
+      }
+      Remove-Item -LiteralPath $failedDirectory -Recurse -Force -ErrorAction SilentlyContinue
       Write-Result $false 'Aggiornamento non riuscito. La versione precedente è stata ripristinata.'
     } catch {
-      Write-Result $false 'Aggiornamento incompleto. Installa nuovamente il launcher con il suo installer.'
+      $_ | Out-String | Add-Content -LiteralPath (Join-Path $Job 'helper.log')
+      Write-Result $false 'Ripristino non riuscito. La copia precedente è ancora disponibile nella cartella di installazione superiore.'
+      exit 1
     }
   } else {
+    Remove-Item -LiteralPath $m.backup -Recurse -Force -ErrorAction SilentlyContinue
     Write-Result $false 'Aggiornamento non riuscito. La versione precedente è stata conservata.'
   }
+  Remove-Item -LiteralPath $m.archive -Force -ErrorAction SilentlyContinue
   if (Test-Path -LiteralPath $m.target) { Start-Process -FilePath $m.target }
   exit 1
 }

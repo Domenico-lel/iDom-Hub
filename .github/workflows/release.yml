@@ -1,6 +1,8 @@
 name: Build and release
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     tags: ['v*']
@@ -11,9 +13,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   release-check:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       build: ${{ steps.check.outputs.build }}
     steps:
@@ -35,23 +36,15 @@ jobs:
             echo "Il tag deve corrispondere alla versione in package.json: $tag"
             exit 1
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            if [[ "$(gh release view "$tag" --json isPrerelease --jq .isPrerelease)" == "true" ]]; then
-              gh release edit "$tag" --prerelease=false --latest --notes-file RELEASE_NOTES.md
-              echo "Release $tag pubblicata come release normale; pacchetti conservati."
-            fi
-            assets="$(gh release view "$tag" --json assets --jq '[.assets[].name] | sort | join(",")')"
-            if [[ "$assets" == "iDom-Launcher-Windows.exe,iDom-Launcher-macOS.dmg" ]]; then
-              echo "build=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "build=true" >> "$GITHUB_OUTPUT"
-            fi
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)" == "false" ]]; then
+            echo "Release $tag già pubblicata. Incrementa la versione per pubblicare nuovi file."
+            echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
   build:
     needs: release-check
-    if: needs.release-check.outputs.build == 'true'
+    if: always() && !cancelled() && (github.event_name == 'pull_request' || needs.release-check.outputs.build == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +56,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 11.25.0
@@ -84,12 +79,17 @@ jobs:
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'src/update-helpers/windows.ps1'), [ref]$null, [ref]$errors) | Out-Null
           if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
+      - name: Verify that Windows restores the entire previous installation
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/windows-update-rollback.ps1
       - name: Validate Mac update helper
         if: runner.os == 'macOS'
         run: /bin/sh -n src/update-helpers/mac.sh
       - run: pnpm run ${{ matrix.command }} --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+          CSC_FOR_PULL_REQUEST: true
       - name: Test update helper from packaged Windows ASAR
         if: runner.os == 'Windows'
         run: pnpm run test:electron --archive=dist/win-unpacked/resources/app.asar
@@ -99,6 +99,15 @@ jobs:
       - name: Complete packaged macOS update through renderer button
         if: runner.os == 'macOS'
         run: pnpm run test:packaged-mac
+      - name: Update macOS 1.0.8 to the new launcher through the existing DMG flow
+        if: runner.os == 'macOS'
+        run: pnpm run test:packaged-mac -- --bridge
+      - name: Restore previous macOS bundle if the update fails to start
+        if: runner.os == 'macOS'
+        run: pnpm run test:packaged-mac -- --rollback
+      - name: Create macOS update ZIP
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/mac-universal/iDom Launcher.app" dist/iDom-Launcher-macOS-update.zip
       - name: Verify universal Mac executable
         if: runner.os == 'macOS'
         run: |
@@ -111,8 +120,10 @@ jobs:
           if-no-files-found: error
           path: |
             dist/iDom-Launcher-macOS.dmg
+            dist/iDom-Launcher-macOS-update.zip
             dist/iDom-Launcher-Windows.exe
   publish:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -139,27 +150,23 @@ jobs:
             echo "Il tag deve corrispondere alla versione in package.json: $tag"
             exit 1
           fi
-          test -s release-assets/iDom-Launcher-macOS.dmg
-          test -s release-assets/iDom-Launcher-Windows.exe
-          sha256sum release-assets/iDom-Launcher-macOS.dmg release-assets/iDom-Launcher-Windows.exe
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/iDom-Launcher-macOS.dmg release-assets/iDom-Launcher-Windows.exe --clobber
+          files=(
+            release-assets/iDom-Launcher-macOS.dmg
+            release-assets/iDom-Launcher-macOS-update.zip
+            release-assets/iDom-Launcher-Windows.exe
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}"
+          if existing="$(gh release view "$tag" --json isDraft,targetCommitish)"; then
+            test "$(jq -r '.isDraft and .targetCommitish == env.GITHUB_SHA' <<< "$existing")" = true
+            gh release upload "$tag" "${files[@]}" --clobber
           else
-            gh release create "$tag" release-assets/iDom-Launcher-macOS.dmg release-assets/iDom-Launcher-Windows.exe \
+            gh release create "$tag" "${files[@]}" \
+              --draft \
               --target "$GITHUB_SHA" \
               --title "iDom Launcher ${version}" \
-              --notes-file RELEASE_NOTES.md \
-              --latest
+              --notes-file RELEASE_NOTES.md
           fi
-          # Remove obsolete downloads only after both replacement installers are uploaded.
           gh release view "$tag" --json assets --jq '.assets[].name' > uploaded-assets.txt
-          grep -Fxq 'iDom-Launcher-macOS.dmg' uploaded-assets.txt
-          grep -Fxq 'iDom-Launcher-Windows.exe' uploaded-assets.txt
-          while IFS= read -r asset; do
-            if [[ "$asset" != "iDom-Launcher-macOS.dmg" && "$asset" != "iDom-Launcher-Windows.exe" ]]; then
-              gh release delete-asset "$tag" "$asset" --yes
-            fi
-          done < uploaded-assets.txt
-          gh release edit "$tag" --prerelease=false --latest --title "iDom Launcher ${version}" --notes-file RELEASE_NOTES.md
-          count="$(gh release view "$tag" --json assets --jq '.assets | length')"
-          test "$count" -eq 2
+          for file in "${files[@]}"; do grep -Fxq "${file##*/}" uploaded-assets.txt; done
+          gh release edit "$tag" --draft=false --latest

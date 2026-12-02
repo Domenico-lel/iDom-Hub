@@ -45,7 +45,12 @@ app.whenReady().then(async()=>{
     const result=path.join(helperUpdater.root,'last-result.json');
     const helperPlan={job,token,version:'1.0.3',bundleId:'it.domenicolella.hub',target:path.join(root,'nonexistent','iDom Launcher.app'),stage:path.join(root,'missing-stage.app'),backup:path.join(root,'missing-backup'),archive:payload,digest:'0'.repeat(64),parentPid:2147483647,parentStarted:'',timeout:2,result};
     await atomicJson(path.join(job,'manifest.json'),helperPlan);
-    await helperUpdater.launchHelper(helperPlan);
+    try{
+      await helperUpdater.launchHelper(helperPlan);
+    }catch(error){
+      console.error(await fs.readFile(path.join(job,'helper.log'),'utf8').catch(()=>''));
+      throw error;
+    }
     assert.equal(helperUpdater.restarting,true);
     const deadline=Date.now()+20000;
     let outcome;
@@ -62,7 +67,7 @@ app.whenReady().then(async()=>{
     console.log('PASS Electron: installed Windows launcher accepted, ASAR backup byte-identical, invalid installation rejected and cleaned.');
   }catch(error){console.error(error);process.exitCode=1;}
   finally{
-    try{if(root)await fs.rm(root,{recursive:true,force:true});}
+    try{if(root)await fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
     catch(error){console.error('Fixture cleanup failed:',error.message);process.exitCode=1;}
     finally{app.exit(process.exitCode||0);}
   }

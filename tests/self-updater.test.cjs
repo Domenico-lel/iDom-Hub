@@ -13,6 +13,13 @@ test('Only newer stable releases for the correct platform are offered',()=>{
  for(const r of [{...release,prerelease:true},{...release,draft:true},{...release,tag_name:'v0.3.0'},{...release,tag_name:'v0.2.0'},{...release,tag_name:'latest'}])assert.equal(releaseInfo(r,'0.3.0','darwin').available,false);
  assert.equal(releaseInfo(release,'0.3.0','win32').available,false);
 });
+test('macOS prefers an update ZIP with a digest and still accepts releases containing only a DMG',()=>{
+ const name='iDom-Launcher-macOS-update.zip';
+ const zip={...asset,name,browser_download_url:asset.browser_download_url.replace(asset.name,name)};
+ assert.equal(releaseInfo({...release,assets:[asset,zip]},'0.3.0','darwin').asset,zip);
+ assert.equal(releaseInfo({...release,assets:[asset,{...zip,digest:null}]},'0.3.0','darwin').asset,asset);
+ assert.equal(releaseInfo(release,'0.3.0','darwin').asset,asset);
+});
 test('Installer must have its own repository URL, bounded size and SHA256',()=>{
  validateAsset(asset);
  for(const a of [{...asset,digest:null},{...asset,size:0},{...asset,size:2**31},{...asset,browser_download_url:'https://github.com/other/repo/releases/download/v1/a'},{...asset,browser_download_url:'https://github.com.evil.example/Domenico-lel/iDom-Hub/releases/download/a'}])assert.throws(()=>validateAsset(a));
